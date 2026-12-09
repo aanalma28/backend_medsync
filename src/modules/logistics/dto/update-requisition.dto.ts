@@ -1,9 +1,10 @@
 import { Type } from 'class-transformer';
 import {
-  ArrayMinSize,
   IsArray,
   IsEnum,
   IsInt,
+  IsNotEmpty,
+  IsOptional,
   IsString,
   Min,
   ValidateNested,
@@ -14,26 +15,44 @@ const editableRequisitionStatuses = [
   RequisitionStatus.APPROVED,
   RequisitionStatus.PARTIAL,
   RequisitionStatus.REJECTED,
+  RequisitionStatus.SHIPPED,
+  RequisitionStatus.COMPLETED,
+  RequisitionStatus.CANCELLED,
 ];
 
 export class UpdateRequisitionItemDto {
   @IsString()
   requisition_item_id!: string;
 
+  @IsString()
+  @IsNotEmpty()
+  stock_batch_id!: string;
+
   @IsInt()
-  @Min(0)
+  @Min(1)
   quantity_approved!: number;
 }
 
 export class UpdateRequisitionDto {
   @IsEnum(editableRequisitionStatuses, {
-    message: 'Status tujuan harus APPROVED, PARTIAL, atau REJECTED',
+    message:
+      'Status tujuan harus APPROVED, PARTIAL, REJECTED, SHIPPED, COMPLETED, atau CANCELLED',
   })
   status!: RequisitionStatus;
 
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  from_warehouse_id?: string;
+
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  to_warehouse_id?: string;
+
+  @IsOptional()
   @IsArray()
-  @ArrayMinSize(1, { message: 'Minimal satu item requisition harus dikirim' })
   @ValidateNested({ each: true })
   @Type(() => UpdateRequisitionItemDto)
-  items!: UpdateRequisitionItemDto[];
+  items?: UpdateRequisitionItemDto[];
 }

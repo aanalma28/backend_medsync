@@ -188,9 +188,21 @@ export class LogisticsController {
 
   /**
    * PATCH /logistics/requisitions/:id
-   * Menyetujui penuh/sebagian atau menolak requisition yang masih dapat diedit.
+   * Menyetujui, menolak, mengirim, atau menyelesaikan penerimaan requisition.
    */
   @Patch('requisitions/:id')
+  @Roles(
+    'LOGISTIC',
+    'OWNER',
+    'SUPERADMIN',
+    'MASTERADMIN',
+    'REGISTER_ADMIN',
+    'GENERAL_DOCTOR',
+    'SPECIALIST_DOCTOR',
+    'PHARMACIST',
+    'NURSE',
+    'PATIENT',
+  )
   @HttpCode(HttpStatus.OK)
   async updateRequisition(
     @Req() request: Request,
@@ -198,7 +210,7 @@ export class LogisticsController {
     @Body() dto: UpdateRequisitionDto,
   ) {
     const user = (request as any).user;
-    return this.logisticsService.updateRequisition(user.id, id, dto);
+    return this.logisticsService.updateRequisition(user.id, id, dto, user.role);
   }
 
   // ─────────────────────────────────────────────

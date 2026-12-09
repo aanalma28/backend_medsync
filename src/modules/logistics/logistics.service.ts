@@ -50,7 +50,11 @@ export class LogisticsService {
    * `Math.max(1, parseInt('abc'))` menghasilkan NaN, yang akan dikirim ke
    * Prisma sebagai `skip: NaN` dan memicu error 500 — helper ini mencegahnya.
    */
-  private toPositiveInt(value: unknown, fallback: number, max?: number): number {
+  private toPositiveInt(
+    value: unknown,
+    fallback: number,
+    max?: number,
+  ): number {
     const parsed = Number.parseInt(String(value ?? ''), 10);
     if (!Number.isFinite(parsed) || parsed < 1) {
       return fallback;
@@ -523,7 +527,9 @@ export class LogisticsService {
               current_stock: item.quantity,
               reference_number: dto.reference_number,
               supplier_name: dto.supplier_name,
-              notes: dto.notes || `Penerimaan barang dari supplier ke ${warehouse.name}`,
+              notes:
+                dto.notes ||
+                `Penerimaan barang dari supplier ke ${warehouse.name}`,
             },
             update: {
               current_stock: { increment: item.quantity },
@@ -560,7 +566,10 @@ export class LogisticsService {
           buy_price: item.buy_price,
           initial_stock: item.quantity,
           current_stock: stockRow.stock,
-          remaining_percentage: item.quantity > 0 ? Math.round((stockRow.stock / item.quantity) * 100) : 0,          
+          remaining_percentage:
+            item.quantity > 0
+              ? Math.round((stockRow.stock / item.quantity) * 100)
+              : 0,
           product_id: product.id,
           product_code: product.code,
           product_name: product.name,
@@ -826,8 +835,7 @@ export class LogisticsService {
 
       const transferredItems: any[] = [];
       const referenceNumber =
-        dto.reference_number ||
-        `TRF-${Date.now().toString(36).toUpperCase()}`;
+        dto.reference_number || `TRF-${Date.now().toString(36).toUpperCase()}`;
 
       for (const item of dto.items) {
         const product = productMap.get(item.product_id);
@@ -1306,6 +1314,18 @@ export class LogisticsService {
           items: {
             orderBy: { createdAt: 'asc' },
             include: {
+              batch_allocations: {
+                include: {
+                  stock_batch: {
+                    select: {
+                      id: true,
+                      batch_number: true,
+                      exp_date: true,
+                      warehouse_id: true,
+                    },
+                  },
+                },
+              },
               product: {
                 select: {
                   id: true,
@@ -1338,13 +1358,19 @@ export class LogisticsService {
     userId: string,
     requisitionId: string,
     dto: UpdateRequisitionDto,
+    userRole: string,
   ) {
     const hospitalId = await this.resolveHospitalId(userId);
+    const logisticsRoles = ['LOGISTIC', 'OWNER', 'SUPERADMIN', 'MASTERADMIN'];
 
     return this.db.$transaction(async (tx: any) => {
       const requisition = await tx.requisitions.findFirst({
         where: { id: requisitionId, hospital_id: hospitalId },
-        include: { items: true },
+        include: {
+          items: {
+            include: { batch_allocations: true },
+          },
+        },
       });
 
       if (!requisition) {
@@ -1353,87 +1379,430 @@ export class LogisticsService {
         );
       }
 
-      if (!['PENDING', 'PARTIAL'].includes(requisition.status)) {
-        throw new ConflictException(
-          'Hanya requisition berstatus PENDING atau PARTIAL yang dapat diperbarui',
-        );
-      }
-
-      if (requisition.items.length === 0) {
-        throw new BadRequestException(
-          'Requisition tanpa item tidak dapat disetujui atau ditolak',
-        );
-      }
-
-      const itemUpdates = new Map<string, number>();
-      for (const item of dto.items) {
-        if (itemUpdates.has(item.requisition_item_id)) {
-          throw new BadRequestException(
-            'Item requisition yang sama tidak boleh dikirim lebih dari satu kali',
+      if (dto.status === 'CANCELLED') {
+        if (requisition.requested_by_id !== userId) {
+          throw new ForbiddenException(
+            'Hanya pemohon requisition yang dapat membatalkan permintaan ini',
           );
         }
-        itemUpdates.set(item.requisition_item_id, item.quantity_approved);
-      }
-
-      if (itemUpdates.size !== requisition.items.length) {
-        throw new BadRequestException(
-          'Semua item requisition harus disertakan tepat satu kali',
+      } else if (!logisticsRoles.includes(userRole)) {
+        throw new ForbiddenException(
+          'Hanya petugas logistik yang dapat memperbarui status requisition ini',
         );
       }
 
-      for (const item of requisition.items) {
-        if (!itemUpdates.has(item.id)) {
-          throw new BadRequestException(
-            'Terdapat item yang bukan bagian dari requisition ini',
-          );
-        }
-
-        if (dto.status === 'APPROVED') {
-          if (itemUpdates.get(item.id) !== item.quantity_requested) {
-            throw new BadRequestException(
-              'Pada status APPROVED, kuantitas disetujui harus sama dengan kuantitas yang diminta',
-            );
-          }
-        }
-
-        if (dto.status === 'PARTIAL') {
-          const currentApproved = item.quantity_approved ?? 0;
-          const nextApproved = itemUpdates.get(item.id);
-
-          if (
-            nextApproved === undefined ||
-            nextApproved <= 0 ||
-            nextApproved < currentApproved ||
-            nextApproved > item.quantity_requested
-          ) {
-            throw new BadRequestException(
-              `Kuantitas item harus lebih besar dari 0, tidak boleh berkurang dari kuantitas yang telah disetujui (${currentApproved}), dan tidak boleh melebihi kuantitas yang diminta (${item.quantity_requested})`,
-            );
-          }
-        }
-      }
+      const allocationStatuses = ['APPROVED', 'PARTIAL'];
+      const currentStatusesByTransition: Record<string, string[]> = {
+        APPROVED: ['PENDING', 'PARTIAL'],
+        PARTIAL: ['PENDING', 'PARTIAL'],
+        REJECTED: ['PENDING', 'PARTIAL', 'APPROVED'],
+        SHIPPED: ['APPROVED', 'PARTIAL'],
+        COMPLETED: ['SHIPPED'],
+        CANCELLED: ['PENDING', 'PARTIAL', 'APPROVED'],
+      };
 
       if (
-        dto.status === 'PARTIAL' &&
-        requisition.items.every((item: any) => {
-          return itemUpdates.get(item.id) === item.quantity_requested;
-        })
+        !currentStatusesByTransition[dto.status]?.includes(requisition.status)
       ) {
-        throw new BadRequestException(
-          'Gunakan status APPROVED jika semua kuantitas disetujui penuh',
+        throw new ConflictException(
+          `Requisition berstatus ${requisition.status} tidak dapat diubah menjadi ${dto.status}`,
         );
+      }
+
+      if (allocationStatuses.includes(dto.status)) {
+        if (!dto.items?.length) {
+          throw new BadRequestException(
+            'items wajib dikirim saat menyetujui requisition',
+          );
+        }
+
+        const allocationsByItem = new Map<string, Map<string, number>>();
+        for (const allocation of dto.items) {
+          if (
+            !requisition.items.some(
+              (item: any) => item.id === allocation.requisition_item_id,
+            )
+          ) {
+            throw new BadRequestException(
+              `Item requisition ${allocation.requisition_item_id} bukan bagian dari requisition ini`,
+            );
+          }
+
+          const batches =
+            allocationsByItem.get(allocation.requisition_item_id) ??
+            new Map<string, number>();
+          batches.set(
+            allocation.stock_batch_id,
+            (batches.get(allocation.stock_batch_id) ?? 0) +
+              allocation.quantity_approved,
+          );
+          allocationsByItem.set(allocation.requisition_item_id, batches);
+        }
+
+        if (allocationsByItem.size !== requisition.items.length) {
+          throw new BadRequestException(
+            'Alokasi batch dan kuantitas harus dikirim untuk setiap item requisition',
+          );
+        }
+
+        const uniqueBatchIds = new Set<string>();
+        const quantityByBatch = new Map<string, number>();
+        const productByBatch = new Map<string, string>();
+        const quantityByItem = new Map<string, number>();
+
+        for (const item of requisition.items) {
+          const batchAllocations = allocationsByItem.get(item.id);
+          if (!batchAllocations?.size) {
+            throw new BadRequestException(
+              `Minimal satu alokasi batch wajib dikirim untuk item requisition ${item.id}`,
+            );
+          }
+
+          const quantityApproved = [...batchAllocations.values()].reduce(
+            (total, quantity) => total + quantity,
+            0,
+          );
+
+          if (quantityApproved > item.quantity_requested) {
+            throw new BadRequestException(
+              `Kuantitas disetujui untuk item ${item.id} tidak boleh melebihi kuantitas yang diminta (${item.quantity_requested})`,
+            );
+          }
+
+          if (
+            dto.status === 'APPROVED' &&
+            quantityApproved !== item.quantity_requested
+          ) {
+            throw new BadRequestException(
+              'Pada status APPROVED, total kuantitas alokasi harus sama dengan kuantitas yang diminta',
+            );
+          }
+
+          if (
+            dto.status === 'PARTIAL' &&
+            (quantityApproved <= 0 ||
+              quantityApproved > item.quantity_requested ||
+              quantityApproved < (item.quantity_approved ?? 0))
+          ) {
+            throw new BadRequestException(
+              `Pada status PARTIAL, total kuantitas harus lebih besar dari kuantitas yang telah disetujui (${item.quantity_approved ?? 0}) dan tidak boleh melebihi kuantitas yang diminta (${item.quantity_requested})`,
+            );
+          }
+
+          quantityByItem.set(item.id, quantityApproved);
+          for (const [batchId, quantity] of batchAllocations) {
+            const existingProductId = productByBatch.get(batchId);
+            if (existingProductId && existingProductId !== item.product_id) {
+              throw new BadRequestException(
+                `Stock batch ${batchId} tidak boleh dialokasikan ke produk yang berbeda`,
+              );
+            }
+            uniqueBatchIds.add(batchId);
+            productByBatch.set(batchId, item.product_id);
+            quantityByBatch.set(
+              batchId,
+              (quantityByBatch.get(batchId) ?? 0) + quantity,
+            );
+          }
+        }
+
+        if (
+          dto.status === 'PARTIAL' &&
+          requisition.items.every(
+            (item: any) =>
+              quantityByItem.get(item.id) === item.quantity_requested,
+          )
+        ) {
+          throw new BadRequestException(
+            'Gunakan status APPROVED jika semua kuantitas disetujui penuh',
+          );
+        }
+
+        if (
+          dto.from_warehouse_id !== requisition.target_warehouse_id ||
+          dto.to_warehouse_id !== requisition.requesting_warehouse_id
+        ) {
+          throw new BadRequestException(
+            'from_warehouse_id dan to_warehouse_id harus sesuai dengan gudang pada requisition',
+          );
+        }
+
+        const selectedBatches = await tx.stockBatch.findMany({
+          where: {
+            id: { in: [...uniqueBatchIds] },
+            hospital_id: hospitalId,
+            warehouse_id: dto.from_warehouse_id,
+          },
+          select: {
+            id: true,
+            product_id: true,
+            current_stock: true,
+          },
+        });
+        const selectedBatchById = new Map<
+          string,
+          { id: string; product_id: string; current_stock: number }
+        >(selectedBatches.map((batch: any) => [batch.id, batch] as const));
+
+        for (const batchId of uniqueBatchIds) {
+          const batch = selectedBatchById.get(batchId);
+          if (!batch || batch.product_id !== productByBatch.get(batchId)) {
+            throw new BadRequestException(
+              `Stock batch ${batchId} tidak ditemukan pada gudang pengirim untuk produk requisition`,
+            );
+          }
+
+          if (batch.current_stock < quantityByBatch.get(batchId)!) {
+            throw new BadRequestException(
+              `Stok batch ${batchId} tidak mencukupi. Tersedia: ${batch.current_stock}, dibutuhkan: ${quantityByBatch.get(batchId)}`,
+            );
+          }
+        }
+
+        await tx.requisitionItemBatchAllocation.deleteMany({
+          where: {
+            requisition_item_id: {
+              in: requisition.items.map((item: any) => item.id),
+            },
+          },
+        });
+
+        for (const item of requisition.items) {
+          await tx.requisitionItems.update({
+            where: { id: item.id },
+            data: { quantity_approved: quantityByItem.get(item.id) },
+          });
+        }
+
+        await tx.requisitionItemBatchAllocation.createMany({
+          data: [...allocationsByItem.entries()].flatMap(
+            ([requisitionItemId, batchAllocations]) =>
+              [...batchAllocations.entries()].map(
+                ([stockBatchId, quantity]) => ({
+                  requisition_item_id: requisitionItemId,
+                  stock_batch_id: stockBatchId,
+                  quantity,
+                }),
+              ),
+          ),
+        });
+      }
+
+      if (dto.status === 'SHIPPED' || dto.status === 'COMPLETED') {
+        if (
+          dto.from_warehouse_id !== requisition.target_warehouse_id ||
+          dto.to_warehouse_id !== requisition.requesting_warehouse_id
+        ) {
+          throw new BadRequestException(
+            'from_warehouse_id dan to_warehouse_id harus sesuai dengan gudang pada requisition',
+          );
+        }
+      }
+
+      if (dto.status === 'SHIPPED') {
+        const quantityByBatch = new Map<
+          string,
+          { product_id: string; quantity: number }
+        >();
+
+        for (const item of requisition.items) {
+          const allocations = item.batch_allocations;
+          const quantityApproved = item.quantity_approved ?? 0;
+          const allocatedQuantity = allocations.reduce(
+            (total: number, allocation: any) => total + allocation.quantity,
+            0,
+          );
+          if (quantityApproved <= 0 || allocatedQuantity !== quantityApproved) {
+            throw new BadRequestException(
+              `Alokasi batch untuk item requisition ${item.id} tidak cocok dengan kuantitas yang disetujui`,
+            );
+          }
+
+          if (!allocations.length) {
+            throw new BadRequestException(
+              `Tidak ada alokasi batch tersimpan untuk item requisition ${item.id}; perbarui persetujuan terlebih dahulu`,
+            );
+          }
+
+          for (const allocation of item.batch_allocations) {
+            const existing = quantityByBatch.get(allocation.stock_batch_id);
+            if (existing && existing.product_id !== item.product_id) {
+              throw new BadRequestException(
+                `Stock batch ${allocation.stock_batch_id} tidak boleh dipakai untuk produk berbeda`,
+              );
+            }
+            quantityByBatch.set(allocation.stock_batch_id, {
+              product_id: item.product_id,
+              quantity: (existing?.quantity ?? 0) + allocation.quantity,
+            });
+          }
+        }
+
+        const batches = await tx.stockBatch.findMany({
+          where: {
+            id: { in: [...quantityByBatch.keys()] },
+            hospital_id: hospitalId,
+            warehouse_id: dto.from_warehouse_id,
+          },
+          select: {
+            id: true,
+            product_id: true,
+            current_stock: true,
+          },
+        });
+        const batchById = new Map<
+          string,
+          { id: string; product_id: string; current_stock: number }
+        >(batches.map((batch: any) => [batch.id, batch] as const));
+
+        const quantityByProduct = new Map<string, number>();
+        for (const [batchId, allocation] of quantityByBatch) {
+          const batch = batchById.get(batchId);
+          if (!batch || batch.product_id !== allocation.product_id) {
+            throw new BadRequestException(
+              `Stock batch ${batchId} tidak ditemukan pada gudang pengirim untuk produk requisition`,
+            );
+          }
+
+          if (batch.current_stock < allocation.quantity) {
+            throw new BadRequestException(
+              `Stok batch ${batchId} tidak mencukupi. Tersedia: ${batch.current_stock}, dibutuhkan: ${allocation.quantity}`,
+            );
+          }
+
+          quantityByProduct.set(
+            allocation.product_id,
+            (quantityByProduct.get(allocation.product_id) ?? 0) +
+              allocation.quantity,
+          );
+        }
+
+        const warehouseStocks = await tx.warehouseStock.findMany({
+          where: {
+            warehouse_id: dto.from_warehouse_id,
+            product_id: { in: [...quantityByProduct.keys()] },
+          },
+          select: { product_id: true, stock: true },
+        });
+        const sourceStockByProduct = new Map<string, number>(
+          warehouseStocks.map(
+            (stock: any) => [stock.product_id, stock.stock] as const,
+          ),
+        );
+
+        for (const [productId, quantity] of quantityByProduct) {
+          const sourceStock = sourceStockByProduct.get(productId);
+          if (sourceStock === undefined || sourceStock < quantity) {
+            throw new BadRequestException(
+              `Stok produk ${productId} di gudang pengirim tidak mencukupi. Tersedia: ${sourceStock ?? 0}, dibutuhkan: ${quantity}`,
+            );
+          }
+
+          const decrement = await tx.warehouseStock.updateMany({
+            where: {
+              product_id: productId,
+              warehouse_id: dto.from_warehouse_id,
+              stock: sourceStock,
+            },
+            data: { stock: { decrement: quantity } },
+          });
+          if (decrement.count !== 1) {
+            throw new ConflictException(
+              'Stok gudang pengirim berubah. Muat ulang sebelum mengirim',
+            );
+          }
+        }
+
+        const inventoryLogs: any[] = [];
+        const currentStockByProduct = new Map<string, number>(
+          sourceStockByProduct,
+        );
+        for (const [batchId, allocation] of quantityByBatch) {
+          const batch = batchById.get(batchId);
+          if (!batch) {
+            throw new BadRequestException(
+              `Stock batch ${batchId} tidak ditemukan pada gudang pengirim`,
+            );
+          }
+
+          const stockBefore = currentStockByProduct.get(allocation.product_id)!;
+          const stockAfter = stockBefore - allocation.quantity;
+
+          const decrement = await tx.stockBatch.updateMany({
+            where: {
+              id: batchId,
+              current_stock: batch.current_stock,
+            },
+            data: { current_stock: { decrement: allocation.quantity } },
+          });
+          if (decrement.count !== 1) {
+            throw new ConflictException(
+              `Stok batch ${batchId} berubah. Muat ulang sebelum mengirim`,
+            );
+          }
+
+          inventoryLogs.push({
+            hospital_id: hospitalId,
+            product_id: allocation.product_id,
+            warehouse_id: dto.from_warehouse_id,
+            target_warehouse_id: dto.to_warehouse_id,
+            stock_batch_id: batchId,
+            user_id: userId,
+            type: 'TRANSFER_OUT',
+            quantity: -allocation.quantity,
+            stock_before: stockBefore,
+            stock_after: stockAfter,
+            reference_number: requisition.requisition_number,
+            notes: `Pengiriman amprahan ke gudang ${dto.to_warehouse_id}`,
+          });
+          currentStockByProduct.set(allocation.product_id, stockAfter);
+        }
+
+        await tx.inventoryLogs.createMany({ data: inventoryLogs });
+      }
+
+      if (dto.status === 'COMPLETED') {
+        const receivedByProduct = new Map<string, number>();
+        for (const item of requisition.items) {
+          receivedByProduct.set(
+            item.product_id,
+            (receivedByProduct.get(item.product_id) ?? 0) +
+              (item.quantity_approved ?? 0),
+          );
+        }
+
+        for (const [productId, quantityReceived] of receivedByProduct) {
+          if (quantityReceived > 0) {
+            await tx.warehouseStock.upsert({
+              where: {
+                product_id_warehouse_id: {
+                  product_id: productId,
+                  warehouse_id: dto.to_warehouse_id,
+                },
+              },
+              create: {
+                product_id: productId,
+                warehouse_id: dto.to_warehouse_id,
+                stock: quantityReceived,
+              },
+              update: { stock: { increment: quantityReceived } },
+            });
+          }
+        }
       }
 
       const updated = await tx.requisitions.updateMany({
         where: {
           id: requisition.id,
           hospital_id: hospitalId,
-          status: { in: ['PENDING', 'PARTIAL'] },
+          status: requisition.status,
           updatedAt: requisition.updatedAt,
         },
         data: {
           status: dto.status,
-          approved_by_id: userId,
+          ...(allocationStatuses.includes(dto.status) && {
+            approved_by_id: userId,
+          }),
         },
       });
 
@@ -1441,15 +1810,6 @@ export class LogisticsService {
         throw new ConflictException(
           'Requisition telah berubah. Muat ulang data sebelum mencoba kembali',
         );
-      }
-
-      if (dto.status !== 'REJECTED') {
-        for (const item of requisition.items) {
-          await tx.requisitionItems.update({
-            where: { id: item.id },
-            data: { quantity_approved: itemUpdates.get(item.id)! },
-          });
-        }
       }
 
       const result = await tx.requisitions.findUnique({
@@ -1470,6 +1830,13 @@ export class LogisticsService {
           items: {
             orderBy: { createdAt: 'asc' },
             include: {
+              batch_allocations: {
+                include: {
+                  stock_batch: {
+                    select: { id: true, batch_number: true, exp_date: true },
+                  },
+                },
+              },
               product: {
                 select: {
                   id: true,
@@ -1484,12 +1851,21 @@ export class LogisticsService {
         },
       });
 
+      const successMessages: Record<string, string> = {
+        APPROVED: 'Requisition berhasil disetujui',
+        PARTIAL: 'Requisition berhasil disetujui sebagian',
+        REJECTED: 'Requisition berhasil ditolak',
+        SHIPPED:
+          'Requisition berhasil dikirim dan stok batch pengirim dipotong',
+        COMPLETED:
+          'Requisition berhasil diterima dan stok gudang penerima diperbarui',
+        CANCELLED: 'Requisition berhasil dibatalkan oleh pemohon',
+      };
+
       return {
         statusCode: 200,
         message:
-          dto.status === 'REJECTED'
-            ? 'Requisition berhasil ditolak'
-            : 'Requisition berhasil diperbarui',
+          successMessages[dto.status] ?? 'Requisition berhasil diperbarui',
         data: result,
       };
     });

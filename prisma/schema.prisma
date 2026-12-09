@@ -377,6 +377,7 @@ model StockBatch {
   createdAt              DateTime            @default(now())
 
   batchInventoryLogs      InventoryLogs[]    @relation("StockBatchInventoryLogs")
+  requisitionAllocations  RequisitionItemBatchAllocation[]
 
   @@unique([product_id, warehouse_id, batch_number])
   @@index([hospital_id])
@@ -429,11 +430,27 @@ model RequisitionItems {
   quantity_approved   Int?         // Jumlah yang disetujui logistik (bisa kurang dari diminta)
   notes               String?      // Catatan per item
 
+  batch_allocations   RequisitionItemBatchAllocation[]
+
   createdAt           DateTime     @default(now())
   updatedAt           DateTime     @updatedAt
 
   @@index([requisition_id])
   @@index([product_id])
+}
+
+model RequisitionItemBatchAllocation {
+  id                  String           @id @default(cuid())
+  requisition_item    RequisitionItems @relation(fields: [requisition_item_id], references: [id], onDelete: Cascade)
+  requisition_item_id String
+  stock_batch         StockBatch       @relation(fields: [stock_batch_id], references: [id], onDelete: Restrict)
+  stock_batch_id      String
+  quantity            Int
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+
+  @@unique([requisition_item_id, stock_batch_id])
+  @@index([stock_batch_id])
 }
 
 // ==========================================

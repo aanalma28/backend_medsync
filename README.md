@@ -1,3 +1,5 @@
+oke, saya ada pikiran sesuat tentang data items dari frontend untuk kondisi status PARTIAL pas update requisitions, apakah prosesnya sudah validasi, apakah batch_id nya itu sudah pernah dipake apa belum?
+
 # 🏥 MedSync Backend API
 
 MedSync adalah sistem *backend* Manajemen Informasi Klinik / Rumah Sakit (SIMRS) berarsitektur *single-tenant*. Sistem ini dirancang untuk mendigitalisasi alur kerja medis, mulai dari pendaftaran pasien, penjadwalan janji temu dengan dokter, hingga pengelolaan resep obat oleh apoteker.
