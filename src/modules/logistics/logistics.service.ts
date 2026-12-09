@@ -551,8 +551,7 @@ export class LogisticsService {
             type: 'PURCHASE',
             quantity: item.quantity,
             stock_before: stockRow.stock - item.quantity,
-            stock_after: stockRow.stock,
-            buy_price: item.buy_price,
+            stock_after: stockRow.stock,            
             source_destination: dto.supplier_name || null,
             reference_number: dto.reference_number || null,
             notes:
