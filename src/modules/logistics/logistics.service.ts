@@ -547,16 +547,19 @@ export class LogisticsService {
             hospital_id: hospitalId,
             product_id: product.id,
             warehouse_id: warehouse.id,
+            stock_batch_id: stockBatchId,
             user_id: userId,
             type: 'PURCHASE',
             quantity: item.quantity,
             stock_before: stockRow.stock - item.quantity,
-            stock_after: stockRow.stock,            
-            source_destination: dto.supplier_name || null,
+            stock_after: stockRow.stock,
             reference_number: dto.reference_number || null,
-            notes:
-              dto.notes ||
-              `Penerimaan barang dari supplier ke ${warehouse.name}`,
+            notes: [
+              dto.supplier_name && `Supplier: ${dto.supplier_name}`,
+              dto.notes || `Penerimaan barang ke ${warehouse.name}`,
+            ]
+              .filter(Boolean)
+              .join(' | '),
           },
         });
 
